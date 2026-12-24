@@ -1,0 +1,65 @@
+{
+  "name": "@syzygy-pqc/ot-pq-tunnel",
+  "version": "1.0.0",
+  "description": "Apache-2.0 Deterministic Post-Quantum UDP Tunnel for OT/ICS, IEC 61850/62351 Substations, IEC 62443 SL-4 SCADA, GSMA PQ.03 5G Core, and DVB-S2X GEO/LEO SATCOM — FIPS 203 ML-KEM-1024 + FIPS 204 ML-DSA-87 epoch handshake, 28-byte binary header, AES-256-GCM / ChaCha20-Poly1305 AEAD, MTU <= 1280 B, systematic XOR FEC single-packet loss recovery, and 0-RTT forward-secret key ratcheting.",
+  "type": "module",
+  "license": "Apache-2.0",
+  "author": "Syzygy Holdings B.V.",
+  "homepage": "https://github.com/arrowv14342492abdoul-ship-it/syzygy-ot-pq-tunnel#readme",
+  "bugs": {
+    "url": "https://github.com/arrowv14342492abdoul-ship-it/syzygy-ot-pq-tunnel/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/arrowv14342492abdoul-ship-it/syzygy-ot-pq-tunnel.git"
+  },
+  "bin": {
+    "ot-pq-tunnel": "bin/ot-pq-tunnel.mjs"
+  },
+  "exports": {
+    ".": "./src/index.mjs"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "Dockerfile",
+    "LICENSE",
+    "README.md",
+    "SECURITY.md"
+  ],
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "keywords": [
+    "pqc",
+    "post-quantum",
+    "ot-security",
+    "ics",
+    "scada",
+    "iec-61850",
+    "iec-62351",
+    "iec-62443",
+    "gsma-pq03",
+    "5g-core",
+    "satcom",
+    "dvb-s2x",
+    "ml-kem-1024",
+    "ml-dsa-87",
+    "fips-203",
+    "fips-204",
+    "fec",
+    "udp-tunnel",
+    "cnsa-2.0"
+  ],
+  "scripts": {
+    "test": "node --test test/otPqTunnel.test.mjs",
+    "selftest": "node bin/ot-pq-tunnel.mjs selftest",
+    "benchmark": "node bin/ot-pq-tunnel.mjs benchmark --profile=IEC_61850_62351_SUBSTATION"
+  },
+  "dependencies": {
+    "@noble/post-quantum": "^0.8.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}
