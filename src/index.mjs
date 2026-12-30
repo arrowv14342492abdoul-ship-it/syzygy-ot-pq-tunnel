@@ -2,34 +2,42 @@
  * @license
  * SPDX-License-Identifier: Apache-2.0
  *
- * @syzygy-pqc/ot-pq-tunnel@1.0.0
- * Deterministic Post-Quantum Framing Protocol for OT/ICS, 5G Core, and DVB-S2X SATCOM.
+ * @syzygy-pqc/ot-pq-tunnel@1.1.0
+ * Deterministic Post-Quantum UDP Framing Protocol for OT/ICS (IEC 61850-90-5 R-GOOSE/R-SV,
+ * IEC 62443 SL-4 SCADA UDP Gateways), 5G Core (GSMA PQ.03), and DVB-S2X SATCOM.
+ *
+ * Scope Note:
+ *   This module provides a generic MTU-clamped UDP PQC framing, AEAD, anti-replay, and FEC tunnel.
+ *   It does NOT parse Layer-2 Ethernet IEC 61850 GOOSE (EtherType 0x88B8), Modbus TCP, or OPC UA binary
+ *   natively — Layer-2 substation GOOSE requires IEC 61850-90-5 R-GOOSE/R-SV UDP encapsulation upstream.
  *
  * Dependencies: ONLY `@noble/post-quantum` (^0.8.0) + Node.js 22 built-ins
- * (`node:crypto`, `node:dgram`, `node:net`).
+ * (`node:crypto`, `node:dgram`).
  *
- * Protocol Invariants:
+ * Protocol Invariants (v1.1.0):
  *   1. Epoch Handshake: NIST FIPS 203 ML-KEM-1024 (1,568 B pk / 1,568 B ct / 32 B ss)
  *      + NIST FIPS 204 ML-DSA-87 (2,592 B pk / 4,627 B sig) mutual peer authentication
- *      + RFC 5869 HKDF-SHA-512 key schedule (32 B AEAD key + 12 B deterministic nonce salt + 32 B chain key).
+ *      + RFC 5869 HKDF-SHA-512 separate directional keys (`i2r` & `r2i`: 32 B AEAD key + 12 B nonce salt each)
+ *      + 32 B forward-secret chain key (zero Frame #1 bidirectional nonce reuse).
  *   2. Compact Deterministic Steady-State Framing:
  *      28 B binary header (bound as AAD) + AES-256-GCM or ChaCha20-Poly1305 ciphertext + 16 B tag
- *      strictly clamped to <= 1,280 B safe MTU (zero IP fragmentation on IEC 61850, SCADA, 5G GTP-U, DVB-S2X).
+ *      strictly clamped to <= 1,280 B safe MTU + RFC 6479 64-bit sliding anti-replay window
+ *      + hard uint32 seqNo rekey cutoff.
  *   3. Authenticate-Before-FEC Systematic XOR Parity:
- *      Every FEC parity shard is itself AEAD-encrypted & authenticated before entering recovery;
- *      recovers any single dropped data shard per (k, 1) block with 0-RTT stall.
- *   4. Zero-RTT Forward-Secret Key Ratchet:
- *      In-band HKDF-SHA-512 epoch advance with immediate memory zeroization of retired keys.
+ *      Every FEC parity shard is independently AEAD-authenticated before entering bounded LRU recovery
+ *      (max 256 groups, epoch-qualified keys); recovers any single dropped data shard per (k, 1) block.
+ *   4. Post-AEAD Authenticated 0-RTT Forward-Secret Key Ratchet:
+ *      Candidate next-epoch keys are verified against the incoming frame's AEAD tag BEFORE committing
+ *      or zeroizing the active epoch key — spoofed ratchet packets cannot brick live sessions.
  */
 
 import crypto from 'node:crypto';
 import dgram from 'node:dgram';
-import net from 'node:net';
 import { ml_kem1024 } from '@noble/post-quantum/ml-kem.js';
 import { ml_dsa87 } from '@noble/post-quantum/ml-dsa.js';
 
 export const PACKAGE_NAME = '@syzygy-pqc/ot-pq-tunnel';
-export const PACKAGE_VERSION = '1.0.0';
+export const PACKAGE_VERSION = '1.1.0';
 export const PROTOCOL_VERSION = 1;
 
 // Exact NIST FIPS 203 (ML-KEM-1024) & FIPS 204 (ML-DSA-87) wire sizes
@@ -41,7 +49,7 @@ export const ML_DSA_87_PK_BYTES = 2592;
 export const ML_DSA_87_SK_BYTES = 4896;
 export const ML_DSA_87_SIG_BYTES = 4627;
 
-// Deterministic framing invariants
+// Deterministic framing, anti-replay, and bounded memory invariants
 export const MAGIC_BYTES = Buffer.from([0x53, 0x59, 0x5a, 0x01]); // "SYZ\x01"
 export const HEADER_BYTES = 28;
 export const AEAD_TAG_BYTES = 16;
@@ -50,12 +58,18 @@ export const MAX_FRAME_PAYLOAD_BYTES = SAFE_MTU_BYTES - HEADER_BYTES - AEAD_TAG_
 export const MAX_FEC_DATA_PAYLOAD_BYTES = MAX_FRAME_PAYLOAD_BYTES - 2; // 1234 B (2 B length prefix in XOR)
 export const CONTROL_CHUNK_HEADER_BYTES = 16;
 export const MAX_CONTROL_CHUNK_PAYLOAD_BYTES = 1184; // 16 + 1184 = 1200 B <= 1280 B safe MTU
+export const REPLAY_WINDOW_BITS = 64;
+export const MAX_SEQ_NO_PER_EPOCH = 0xfffffff0; // Hard uint32 rekey cutoff (never wraps 0xffffffff)
+export const MAX_FEC_GROUPS_DEFAULT = 256;
+export const DIRECTION_INITIATOR = 0; // Initiator -> Responder
+export const DIRECTION_RESPONDER = 1; // Responder -> Initiator
 
 // Frame header flags
 export const FLAG_IS_PARITY = 0x01;
 export const FLAG_CIPHER_CHACHA20 = 0x02;
 export const FLAG_RATCHET_MARKER = 0x04;
 export const FLAG_CONTROL_CHUNK = 0x08;
+export const FLAG_DIR_RESPONDER = 0x10; // 0 = Initiator -> Responder, 1 = Responder -> Initiator
 
 export const SUPPORTED_CIPHERS = Object.freeze(['aes-256-gcm', 'chacha20-poly1305']);
 
@@ -66,12 +80,12 @@ export const WIRE_HEADER_SPEC = Object.freeze([
   { offset: 0, bytes: 4, field: 'magicVersion', encoding: 'ASCII+u8 (0x53595A01)', purpose: 'Protocol magic ("SYZ") + protocol version (0x01)' },
   { offset: 4, bytes: 8, field: 'sessionId', encoding: 'uint64 / 8 B opaque', purpose: 'ML-KEM-1024 epoch session identifier' },
   { offset: 12, bytes: 4, field: 'epoch', encoding: 'uint32 BE', purpose: 'Forward-secret HKDF key ratchet epoch (starts at 1)' },
-  { offset: 16, bytes: 4, field: 'seqNo', encoding: 'uint32 BE', purpose: 'Monotonic frame sequence number (deterministic nonce input)' },
-  { offset: 20, bytes: 2, field: 'fecGroupId', encoding: 'uint16 BE', purpose: 'Systematic XOR FEC block identifier' },
+  { offset: 16, bytes: 4, field: 'seqNo', encoding: 'uint32 BE', purpose: 'Monotonic frame sequence number (RFC 6479 replay + deterministic nonce input)' },
+  { offset: 20, bytes: 2, field: 'fecGroupId', encoding: 'uint16 BE', purpose: 'Systematic XOR FEC block identifier (epoch-qualified)' },
   { offset: 22, bytes: 1, field: 'shardIndex', encoding: 'uint8', purpose: 'Shard index within block (0..k-1 data, k parity)' },
   { offset: 23, bytes: 1, field: 'fecDataCount', encoding: 'uint8', purpose: 'Number of data shards k in FEC block (1..16)' },
-  { offset: 24, bytes: 1, field: 'flags', encoding: 'uint8 bitmask', purpose: '0x01=PARITY, 0x02=CHACHA20, 0x04=RATCHET, 0x08=CTRL' },
-  { offset: 25, bytes: 1, field: 'profileCode', encoding: 'uint8', purpose: 'Link profile enum (1=IEC61850 .. 5=DVB-S2X-LEO)' },
+  { offset: 24, bytes: 1, field: 'flags', encoding: 'uint8 bitmask', purpose: '0x01=PARITY, 0x02=CHACHA20, 0x04=RATCHET, 0x08=CTRL, 0x10=DIR_RESPONDER' },
+  { offset: 25, bytes: 1, field: 'profileCode', encoding: 'uint8', purpose: 'Link profile enum (1=IEC61850-90-5 .. 5=DVB-S2X-LEO)' },
   { offset: 26, bytes: 2, field: 'payloadLen', encoding: 'uint16 BE', purpose: 'Authenticated ciphertext length (<= 1,236 B; total <= 1,280 B MTU)' },
 ]);
 
@@ -82,9 +96,9 @@ export const OT_SATCOM_PROFILES = Object.freeze({
   IEC_61850_62351_SUBSTATION: Object.freeze({
     id: 'IEC_61850_62351_SUBSTATION',
     code: 1,
-    name: 'IEC 61850 / IEC 62351-6 Substation GOOSE & Sampled Values',
-    shortName: 'IEC 61850 Substation',
-    sector: 'Energy Grid & HV Protection Relays',
+    name: 'IEC 61850-90-5 / IEC 62351-6 Substation R-GOOSE & R-SV UDP',
+    shortName: 'IEC 61850-90-5 R-GOOSE',
+    sector: 'Energy Grid & HV Protection Relays (UDP Routable GOOSE/SV)',
     baseRttMs: 0.6,
     maxLatencyBudgetMs: 4.0,
     targetFramingJitterMs: 1.2,
@@ -99,9 +113,9 @@ export const OT_SATCOM_PROFILES = Object.freeze({
     ratchetIntervalSec: 60,
     ratchetMaxFrames: 4096,
     linkBandwidthMbps: 100,
-    standards: Object.freeze(['IEC 61850-5 Class P1/P2', 'IEC 62351-6:2020', 'CNSA 2.0 Cat-5', 'NIS2 Critical Energy']),
+    standards: Object.freeze(['IEC 61850-90-5 (R-GOOSE/R-SV)', 'IEC 62351-6:2020', 'CNSA 2.0 Cat-5', 'NIS2 Critical Energy']),
     engineeringRationale:
-      'Substation protection trip GOOSE/SV messages enforce a strict < 4 ms end-to-end delivery window. Raw PQ TLS over TCP breaks protection timing on single EMI burst drops; UDP + 28 B header + (4,1) XOR FEC recovers lost frames with 0-RTT stall.',
+      'Routable substation protection R-GOOSE/R-SV messages over UDP (IEC 61850-90-5; native L2 Ethernet 0x88B8 requires upstream R-GOOSE encapsulation) enforce strict < 4 ms windows. UDP + 28 B header + (4,1) XOR FEC recovers isolated drops with 0-RTT stall.',
   }),
   IEC_62443_SL4_SCADA: Object.freeze({
     id: 'IEC_62443_SL4_SCADA',
@@ -283,13 +297,89 @@ export function generatePeerIdentity(peerId = 'ot-gateway-node') {
   };
 }
 
+// ============================================================================
+// 1A. RFC 6479 64-Bit Sliding Anti-Replay Window
+// ============================================================================
+
 /**
- * Derives 32 B AEAD key + 12 B deterministic nonce salt + 32 B forward-secret chain key
- * via RFC 5869 HKDF-SHA-512.
+ * Deterministic RFC 6479 64-bit sliding anti-replay window.
+ * `check(seqNo)` is pure/read-only so unauthenticated spoofed packets NEVER
+ * advance `highestSeq`; `commit(seqNo)` is called strictly AFTER AEAD succeeds.
+ */
+export class ReplayWindow64 {
+  constructor(windowSize = REPLAY_WINDOW_BITS) {
+    this.windowSize = Math.max(1, Math.min(64, Math.floor(windowSize)));
+    this.mask = this.windowSize === 64 ? (1n << 64n) - 1n : (1n << BigInt(this.windowSize)) - 1n;
+    this.highestSeq = 0;
+    this.bitmap = 0n;
+    this.acceptedCount = 0;
+    this.rejectedCount = 0;
+  }
+
+  /**
+   * Read-only replay admissibility check (safe to run prior to AEAD decryption).
+   * @param {number} seqNo
+   */
+  check(seqNo) {
+    if (!Number.isSafeInteger(seqNo) || seqNo < 1 || seqNo > 0xffffffff) {
+      return { ok: false, reason: 'REPLAY_INVALID_SEQNO' };
+    }
+    if (seqNo > this.highestSeq) {
+      return { ok: true, reason: null };
+    }
+    const diff = this.highestSeq - seqNo;
+    if (diff >= this.windowSize) {
+      return { ok: false, reason: 'REPLAY_SEQNO_TOO_OLD' };
+    }
+    if ((this.bitmap & (1n << BigInt(diff))) !== 0n) {
+      return { ok: false, reason: 'REPLAY_DUPLICATE_SEQNO' };
+    }
+    return { ok: true, reason: null };
+  }
+
+  /**
+   * Commits an AEAD-authenticated sequence number into the sliding window.
+   * @param {number} seqNo
+   */
+  commit(seqNo) {
+    const verdict = this.check(seqNo);
+    if (!verdict.ok) {
+      this.rejectedCount += 1;
+      throw new Error(`Anti-replay rejection (${verdict.reason}): seqNo=${seqNo}, highestSeq=${this.highestSeq}`);
+    }
+    if (seqNo > this.highestSeq) {
+      const shift = seqNo - this.highestSeq;
+      if (shift >= this.windowSize) {
+        this.bitmap = 1n;
+      } else {
+        this.bitmap = ((this.bitmap << BigInt(shift)) | 1n) & this.mask;
+      }
+      this.highestSeq = seqNo;
+    } else {
+      const diff = this.highestSeq - seqNo;
+      this.bitmap |= 1n << BigInt(diff);
+    }
+    this.acceptedCount += 1;
+  }
+
+  reset() {
+    this.highestSeq = 0;
+    this.bitmap = 0n;
+  }
+}
+
+/**
+ * Derives separate bidirectional directional AEAD keys & nonce salts via RFC 5869 HKDF-SHA-512:
+ *   - `i2r` (Initiator -> Responder): 32 B AEAD key + 12 B nonce salt
+ *   - `r2i` (Responder -> Initiator): 32 B AEAD key + 12 B nonce salt
+ *   - `chainKey` (32 B forward-secret epoch chain key)
+ * Guarantees ZERO bidirectional (key, nonce) reuse on Frame #1 or any subsequent frame.
+ *
  * @param {{
  *   sharedSecret: Buffer,
  *   transcriptHash: Buffer,
  *   sessionId: Buffer,
+ *   role?: 'initiator' | 'responder',
  *   epoch?: number,
  *   profileId: string,
  *   cipher: 'aes-256-gcm' | 'chacha20-poly1305',
@@ -298,23 +388,46 @@ export function generatePeerIdentity(peerId = 'ot-gateway-node') {
  */
 export function deriveEpochKeys(params) {
   const epoch = params.epoch ?? 1;
+  const role = params.role === 'responder' ? 'responder' : 'initiator';
   const profile = resolveProfile(params.profileId);
   const cipher = resolveCipher(params.cipher, profile.defaultCipher);
   const fecDataShards = Math.max(1, Math.min(16, Math.floor(params.fecDataShards || profile.defaultFecDataShards)));
 
-  const info = Buffer.from(
-    `SYZ-OT-PQ-V1|EPOCH-KEYS|profile=${profile.id}|cipher=${cipher}|epoch=${epoch}`,
+  const i2rInfo = Buffer.from(
+    `SYZ-OT-PQ-V1.1|DIR=I2R|profile=${profile.id}|cipher=${cipher}|epoch=${epoch}`,
     'utf8',
   );
-  const okm = Buffer.from(crypto.hkdfSync('sha512', params.sharedSecret, params.transcriptHash, info, 76));
+  const r2iInfo = Buffer.from(
+    `SYZ-OT-PQ-V1.1|DIR=R2I|profile=${profile.id}|cipher=${cipher}|epoch=${epoch}`,
+    'utf8',
+  );
+  const chainInfo = Buffer.from(
+    `SYZ-OT-PQ-V1.1|CHAIN|profile=${profile.id}|cipher=${cipher}|epoch=${epoch}`,
+    'utf8',
+  );
 
-  const aeadKey = Buffer.from(okm.subarray(0, 32));
-  const nonceSalt = Buffer.from(okm.subarray(32, 44));
-  const chainKey = Buffer.from(okm.subarray(44, 76));
-  okm.fill(0);
+  const i2rOkm = Buffer.from(crypto.hkdfSync('sha512', params.sharedSecret, params.transcriptHash, i2rInfo, 44));
+  const r2iOkm = Buffer.from(crypto.hkdfSync('sha512', params.sharedSecret, params.transcriptHash, r2iInfo, 44));
+  const chainKey = Buffer.from(crypto.hkdfSync('sha512', params.sharedSecret, params.transcriptHash, chainInfo, 32));
+
+  const i2rKey = Buffer.from(i2rOkm.subarray(0, 32));
+  const i2rNonceSalt = Buffer.from(i2rOkm.subarray(32, 44));
+  const r2iKey = Buffer.from(r2iOkm.subarray(0, 32));
+  const r2iNonceSalt = Buffer.from(r2iOkm.subarray(32, 44));
+  i2rOkm.fill(0);
+  r2iOkm.fill(0);
+
+  const isInitiator = role === 'initiator';
+  const txKey = isInitiator ? i2rKey : r2iKey;
+  const txNonceSalt = isInitiator ? i2rNonceSalt : r2iNonceSalt;
+  const rxKey = isInitiator ? r2iKey : i2rKey;
+  const rxNonceSalt = isInitiator ? r2iNonceSalt : i2rNonceSalt;
+  const txDirection = isInitiator ? DIRECTION_INITIATOR : DIRECTION_RESPONDER;
+  const rxDirection = isInitiator ? DIRECTION_RESPONDER : DIRECTION_INITIATOR;
 
   return {
     protocolVersion: PROTOCOL_VERSION,
+    role,
     sessionId: Buffer.from(params.sessionId),
     sessionIdHex: Buffer.from(params.sessionId).toString('hex'),
     profileId: profile.id,
@@ -323,18 +436,31 @@ export function deriveEpochKeys(params) {
     fecDataShards,
     epoch,
     seqNo: 0,
+    lastSentSeqNo: 0,
     fecGroupId: 0,
-    aeadKey,
-    nonceSalt,
+    txDirection,
+    rxDirection,
+    txKey,
+    txNonceSalt,
+    rxKey,
+    rxNonceSalt,
+    // Legacy aliases point to this peer's outbound TX key/salt for ergonomic inspection
+    aeadKey: txKey,
+    nonceSalt: txNonceSalt,
     chainKey,
-    aeadKeyFingerprintSha256: sha256Hex(aeadKey).slice(0, 16),
+    replayWindow: new ReplayWindow64(REPLAY_WINDOW_BITS),
+    txKeyFingerprintSha256: sha256Hex(txKey).slice(0, 16),
+    rxKeyFingerprintSha256: sha256Hex(rxKey).slice(0, 16),
+    aeadKeyFingerprintSha256: sha256Hex(txKey).slice(0, 16),
     chainKeyFingerprintSha256: sha256Hex(chainKey).slice(0, 16),
     transcriptHashHex: Buffer.from(params.transcriptHash).toString('hex'),
     ratchetCount: 0,
     epochHistory: [
       {
         epoch,
-        aeadKeyFingerprintSha256: sha256Hex(aeadKey).slice(0, 16),
+        txKeyFingerprintSha256: sha256Hex(txKey).slice(0, 16),
+        rxKeyFingerprintSha256: sha256Hex(rxKey).slice(0, 16),
+        aeadKeyFingerprintSha256: sha256Hex(txKey).slice(0, 16),
         chainKeyFingerprintSha256: sha256Hex(chainKey).slice(0, 16),
         reason: 'ML-KEM-1024+ML-DSA-87_INITIAL_HANDSHAKE',
         activatedAtIso: new Date().toISOString(),
@@ -429,7 +555,7 @@ export function createClientHello({ initiatorIdentity, profileId, cipher, fecDat
 
 /**
  * Step 2: Responder verifies initiator's ML-DSA-87 signature, encapsulates ML-KEM-1024 shared secret,
- * signs ServerHello transcript with ML-DSA-87, and derives epoch-1 session keys.
+ * signs ServerHello transcript with ML-DSA-87, and derives directional epoch-1 responder keys.
  */
 export function respondServerHello({ clientHello, expectedInitiatorPublicKey, responderIdentity }) {
   if (!clientHello || clientHello.type !== 'CLIENT_HELLO') {
@@ -487,6 +613,7 @@ export function respondServerHello({ clientHello, expectedInitiatorPublicKey, re
     sharedSecret: sharedSecretBuf,
     transcriptHash: fullTranscriptHash,
     sessionId,
+    role: 'responder',
     epoch: 1,
     profileId: clientHello.profileId,
     cipher: clientHello.cipher,
@@ -512,7 +639,7 @@ export function respondServerHello({ clientHello, expectedInitiatorPublicKey, re
 
 /**
  * Step 3: Initiator verifies responder's ML-DSA-87 signature, decapsulates ML-KEM-1024 ciphertext,
- * wipes ephemeral KEM secret key, and derives identical epoch-1 session keys.
+ * wipes ephemeral KEM secret key, and derives directional epoch-1 initiator keys.
  */
 export function finalizeClientHandshake({ clientHelloState, serverHello, expectedResponderPublicKey }) {
   if (!serverHello || serverHello.type !== 'SERVER_HELLO') {
@@ -553,6 +680,7 @@ export function finalizeClientHandshake({ clientHelloState, serverHello, expecte
     sharedSecret: sharedSecretBuf,
     transcriptHash: fullTranscriptHash,
     sessionId: serverHello.sessionId,
+    role: 'initiator',
     epoch: 1,
     profileId: clientHelloState.message.profileId,
     cipher: clientHelloState.message.cipher,
@@ -599,16 +727,19 @@ export function performEpochHandshake({
   });
 
   const sharedSecretMatch = crypto.timingSafeEqual(shState.sharedSecretBuf, finState.sharedSecretBuf);
-  const aeadKeyMatch = crypto.timingSafeEqual(shState.session.aeadKey, finState.session.aeadKey);
-  const nonceSaltMatch = crypto.timingSafeEqual(shState.session.nonceSalt, finState.session.nonceSalt);
+  const i2rKeyMatch = crypto.timingSafeEqual(finState.session.txKey, shState.session.rxKey);
+  const r2iKeyMatch = crypto.timingSafeEqual(shState.session.txKey, finState.session.rxKey);
+  const i2rSaltMatch = crypto.timingSafeEqual(finState.session.txNonceSalt, shState.session.rxNonceSalt);
+  const r2iSaltMatch = crypto.timingSafeEqual(shState.session.txNonceSalt, finState.session.rxNonceSalt);
+  const directionalKeysDistinct = !crypto.timingSafeEqual(finState.session.txKey, shState.session.txKey);
   const chainKeyMatch = crypto.timingSafeEqual(shState.session.chainKey, finState.session.chainKey);
 
   // Zeroize raw shared secret buffers after deriving HKDF keys
   shState.sharedSecretBuf.fill(0);
   finState.sharedSecretBuf.fill(0);
 
-  if (!sharedSecretMatch || !aeadKeyMatch || !nonceSaltMatch || !chainKeyMatch) {
-    throw new Error('Epoch handshake key agreement invariant failed');
+  if (!sharedSecretMatch || !i2rKeyMatch || !r2iKeyMatch || !i2rSaltMatch || !r2iSaltMatch || !directionalKeysDistinct || !chainKeyMatch) {
+    throw new Error('Epoch handshake directional key agreement invariant failed');
   }
 
   return {
@@ -626,8 +757,11 @@ export function performEpochHandshake({
       initiatorPeerAuthenticated: true,
       responderPeerAuthenticated: true,
       sharedSecretMatch,
-      derivedKeysMatch: aeadKeyMatch && nonceSaltMatch && chainKeyMatch,
+      derivedKeysMatch: i2rKeyMatch && r2iKeyMatch && i2rSaltMatch && r2iSaltMatch && chainKeyMatch,
+      directionalKeysDistinct,
       sharedSecretFingerprintSha256: finState.sharedSecretSha256.slice(0, 16),
+      txKeyFingerprintSha256: finState.session.txKeyFingerprintSha256,
+      rxKeyFingerprintSha256: finState.session.rxKeyFingerprintSha256,
       aeadKeyFingerprintSha256: finState.session.aeadKeyFingerprintSha256,
       chainKeyFingerprintSha256: finState.session.chainKeyFingerprintSha256,
       transcriptHashPrefixHex: finState.session.transcriptHashHex.slice(0, 32),
@@ -650,49 +784,107 @@ export function performEpochHandshake({
 // ============================================================================
 
 /**
+ * Computes candidate next-epoch directional keys WITHOUT mutating or zeroizing the live session.
+ * Used for post-AEAD authenticated in-band ratcheting (prevents unauthenticated ratchet DoS).
+ * @param {ReturnType<typeof deriveEpochKeys>} session
+ */
+export function peekNextEpochKeys(session) {
+  const nextEpoch = session.epoch + 1;
+  const epochBe = Buffer.alloc(4);
+  epochBe.writeUInt32BE(nextEpoch, 0);
+  const salt = sha512Buf(Buffer.from('SYZ-OT-PQ-V1.1|RATCHET-SALT|', 'utf8'), session.sessionId, epochBe);
+
+  const i2rInfo = Buffer.from(
+    `SYZ-OT-PQ-V1.1|RATCHET|DIR=I2R|profile=${session.profileId}|cipher=${session.cipher}|epoch=${nextEpoch}`,
+    'utf8',
+  );
+  const r2iInfo = Buffer.from(
+    `SYZ-OT-PQ-V1.1|RATCHET|DIR=R2I|profile=${session.profileId}|cipher=${session.cipher}|epoch=${nextEpoch}`,
+    'utf8',
+  );
+  const chainInfo = Buffer.from(
+    `SYZ-OT-PQ-V1.1|RATCHET|CHAIN|profile=${session.profileId}|cipher=${session.cipher}|epoch=${nextEpoch}`,
+    'utf8',
+  );
+
+  const i2rOkm = Buffer.from(crypto.hkdfSync('sha512', session.chainKey, salt, i2rInfo, 44));
+  const r2iOkm = Buffer.from(crypto.hkdfSync('sha512', session.chainKey, salt, r2iInfo, 44));
+  const nextChainKey = Buffer.from(crypto.hkdfSync('sha512', session.chainKey, salt, chainInfo, 32));
+
+  const i2rKey = Buffer.from(i2rOkm.subarray(0, 32));
+  const i2rNonceSalt = Buffer.from(i2rOkm.subarray(32, 44));
+  const r2iKey = Buffer.from(r2iOkm.subarray(0, 32));
+  const r2iNonceSalt = Buffer.from(r2iOkm.subarray(32, 44));
+  i2rOkm.fill(0);
+  r2iOkm.fill(0);
+
+  const isInitiator = session.role !== 'responder';
+  const nextTxKey = isInitiator ? i2rKey : r2iKey;
+  const nextTxNonceSalt = isInitiator ? i2rNonceSalt : r2iNonceSalt;
+  const nextRxKey = isInitiator ? r2iKey : i2rKey;
+  const nextRxNonceSalt = isInitiator ? r2iNonceSalt : i2rNonceSalt;
+
+  return {
+    nextEpoch,
+    nextTxKey,
+    nextTxNonceSalt,
+    nextRxKey,
+    nextRxNonceSalt,
+    nextChainKey,
+    zeroize() {
+      nextTxKey.fill(0);
+      nextTxNonceSalt.fill(0);
+      nextRxKey.fill(0);
+      nextRxNonceSalt.fill(0);
+      nextChainKey.fill(0);
+    },
+  };
+}
+
+/**
  * Advances a tunnel session to the next cryptographic epoch with zero round-trips,
- * deriving fresh (aeadKey, nonceSalt, chainKey) via HKDF-SHA-512 and zeroizing retired keys.
+ * deriving fresh directional `(txKey, txNonceSalt, rxKey, rxNonceSalt, chainKey)` via HKDF-SHA-512,
+ * zeroizing ALL retired key buffers, and resetting the per-epoch seqNo and RFC 6479 replay window.
  * @param {ReturnType<typeof deriveEpochKeys>} session
  * @param {{ reason?: string, zeroizePrevious?: boolean }} [opts]
  */
 export function ratchetSessionEpoch(session, opts = {}) {
   const prevEpoch = session.epoch;
-  const nextEpoch = prevEpoch + 1;
   const zeroizePrevious = opts.zeroizePrevious !== false;
-
-  const epochBe = Buffer.alloc(4);
-  epochBe.writeUInt32BE(nextEpoch, 0);
-  const salt = sha512Buf(Buffer.from('SYZ-OT-PQ-V1|RATCHET-SALT|', 'utf8'), session.sessionId, epochBe);
-  const info = Buffer.from(
-    `SYZ-OT-PQ-V1|RATCHET|profile=${session.profileId}|cipher=${session.cipher}|epoch=${nextEpoch}`,
-    'utf8',
-  );
-
-  const okm = Buffer.from(crypto.hkdfSync('sha512', session.chainKey, salt, info, 76));
-  const nextAeadKey = Buffer.from(okm.subarray(0, 32));
-  const nextNonceSalt = Buffer.from(okm.subarray(32, 44));
-  const nextChainKey = Buffer.from(okm.subarray(44, 76));
-  okm.fill(0);
+  const candidate = peekNextEpochKeys(session);
 
   const prevAeadFingerprint = session.aeadKeyFingerprintSha256;
   const prevChainFingerprint = session.chainKeyFingerprintSha256;
 
   if (zeroizePrevious) {
-    session.aeadKey.fill(0);
-    session.nonceSalt.fill(0);
+    session.txKey.fill(0);
+    session.txNonceSalt.fill(0);
+    session.rxKey.fill(0);
+    session.rxNonceSalt.fill(0);
     session.chainKey.fill(0);
   }
 
-  session.epoch = nextEpoch;
-  session.aeadKey = nextAeadKey;
-  session.nonceSalt = nextNonceSalt;
-  session.chainKey = nextChainKey;
-  session.aeadKeyFingerprintSha256 = sha256Hex(nextAeadKey).slice(0, 16);
-  session.chainKeyFingerprintSha256 = sha256Hex(nextChainKey).slice(0, 16);
+  session.epoch = candidate.nextEpoch;
+  session.seqNo = 0;
+  session.lastSentSeqNo = 0;
+  session.txKey = candidate.nextTxKey;
+  session.txNonceSalt = candidate.nextTxNonceSalt;
+  session.rxKey = candidate.nextRxKey;
+  session.rxNonceSalt = candidate.nextRxNonceSalt;
+  session.aeadKey = candidate.nextTxKey;
+  session.nonceSalt = candidate.nextTxNonceSalt;
+  session.chainKey = candidate.nextChainKey;
+  session.replayWindow = new ReplayWindow64(REPLAY_WINDOW_BITS);
+  session.txKeyFingerprintSha256 = sha256Hex(candidate.nextTxKey).slice(0, 16);
+  session.rxKeyFingerprintSha256 = sha256Hex(candidate.nextRxKey).slice(0, 16);
+  session.aeadKeyFingerprintSha256 = session.txKeyFingerprintSha256;
+  session.chainKeyFingerprintSha256 = sha256Hex(candidate.nextChainKey).slice(0, 16);
   session.ratchetCount += 1;
 
   const record = {
-    epoch: nextEpoch,
+    epoch: candidate.nextEpoch,
+    txKeyFingerprintSha256: session.txKeyFingerprintSha256,
+    rxKeyFingerprintSha256: session.rxKeyFingerprintSha256,
     aeadKeyFingerprintSha256: session.aeadKeyFingerprintSha256,
     chainKeyFingerprintSha256: session.chainKeyFingerprintSha256,
     reason: opts.reason || '0-RTT_INBAND_FORWARD_SECRET_RATCHET',
@@ -702,7 +894,7 @@ export function ratchetSessionEpoch(session, opts = {}) {
 
   return {
     previousEpoch: prevEpoch,
-    newEpoch: nextEpoch,
+    newEpoch: candidate.nextEpoch,
     previousKeyZeroized: zeroizePrevious,
     previousAeadKeyFingerprintSha256: prevAeadFingerprint,
     newAeadKeyFingerprintSha256: session.aeadKeyFingerprintSha256,
@@ -787,18 +979,22 @@ export function decodeFrameHeader(buf) {
     isParity: Boolean(flags & FLAG_IS_PARITY),
     cipher: flags & FLAG_CIPHER_CHACHA20 ? 'chacha20-poly1305' : 'aes-256-gcm',
     isRatchetMarker: Boolean(flags & FLAG_RATCHET_MARKER),
+    direction: flags & FLAG_DIR_RESPONDER ? DIRECTION_RESPONDER : DIRECTION_INITIATOR,
     profileCode,
     payloadLen,
   };
 }
 
 /**
- * Constructs a unique deterministic 96-bit (12-byte) AEAD nonce from the epoch nonce salt
- * and frame metadata, eliminating CSPRNG stalls and guaranteeing zero nonce reuse.
+ * Constructs a unique deterministic 96-bit (12-byte) AEAD nonce from the directional epoch nonce salt,
+ * 1-byte direction discriminator (`0=initiator->responder`, `1=responder->initiator`), parity bit,
+ * epoch, and monotonic `seqNo` — guaranteeing zero bidirectional or cross-epoch nonce reuse.
  */
-export function deriveDeterministicNonce(nonceSalt, epoch, seqNo, isParity, fecGroupId) {
+export function deriveDeterministicNonce(nonceSalt, epoch, seqNo, isParity, fecGroupId, direction = DIRECTION_INITIATOR) {
   const counter = Buffer.alloc(12);
-  const domainWord = isParity ? ((0x80000000 | (fecGroupId & 0xffff)) >>> 0) : 0;
+  const dirByte = (direction & 0x01) << 24;
+  const parityBits = isParity ? (0x80000000 | (fecGroupId & 0xffff)) : 0;
+  const domainWord = (dirByte | parityBits) >>> 0;
   counter.writeUInt32BE(domainWord, 0);
   counter.writeUInt32BE(epoch >>> 0, 4);
   counter.writeUInt32BE(seqNo >>> 0, 8);
@@ -810,8 +1006,9 @@ export function deriveDeterministicNonce(nonceSalt, epoch, seqNo, isParity, fecG
 }
 
 /**
- * Seals (encrypts + authenticates) either a steady-state data frame or an FEC parity shard.
- * The 28-byte binary header is authenticated as AAD.
+ * Seals (encrypts + authenticates) either a steady-state data frame or an FEC parity shard
+ * using the session's outbound directional key (`txKey`, `txNonceSalt`, `txDirection`).
+ * Enforces strict monotonic `seqNo` and hard uint32 rekey cutoff (`MAX_SEQ_NO_PER_EPOCH`).
  */
 export function sealFrame(session, payload, opts = {}) {
   const plaintext = Buffer.isBuffer(payload) ? payload : Buffer.from(payload);
@@ -820,7 +1017,23 @@ export function sealFrame(session, payload, opts = {}) {
   const fecGroupId = opts.fecGroupId ?? session.fecGroupId;
   const fecDataCount = opts.fecDataCount ?? session.fecDataShards;
   const shardIndex = opts.shardIndex ?? (isParity ? fecDataCount : 0);
-  const seqNo = opts.seqNo ?? ++session.seqNo;
+
+  const nextSeq = opts.seqNo !== undefined ? Number(opts.seqNo) : session.seqNo + 1;
+  if (!Number.isSafeInteger(nextSeq) || nextSeq < 1) {
+    throw new Error(`Invalid frame sequence number ${nextSeq} (must be positive uint32)`);
+  }
+  if (nextSeq > MAX_SEQ_NO_PER_EPOCH) {
+    throw new Error(
+      `EPOCH_SEQNO_EXHAUSTED_REKEY_REQUIRED: seqNo=${nextSeq} exceeds uint32 epoch cutoff (${MAX_SEQ_NO_PER_EPOCH}); call ratchetSessionEpoch()`,
+    );
+  }
+  if (nextSeq <= (session.lastSentSeqNo ?? 0)) {
+    throw new Error(
+      `NONCE_REUSE_BLOCKED: non-monotonic seqNo=${nextSeq} <= lastSentSeqNo=${session.lastSentSeqNo} in epoch ${session.epoch}`,
+    );
+  }
+  session.seqNo = nextSeq;
+  session.lastSentSeqNo = nextSeq;
 
   if (plaintext.length > MAX_FRAME_PAYLOAD_BYTES) {
     throw new Error(
@@ -828,15 +1041,20 @@ export function sealFrame(session, payload, opts = {}) {
     );
   }
 
+  const txDirection = session.txDirection ?? DIRECTION_INITIATOR;
+  const txKey = session.txKey || session.aeadKey;
+  const txNonceSalt = session.txNonceSalt || session.nonceSalt;
+
   let flags = 0;
   if (isParity) flags |= FLAG_IS_PARITY;
   if (session.cipher === 'chacha20-poly1305') flags |= FLAG_CIPHER_CHACHA20;
   if (isRatchetMarker) flags |= FLAG_RATCHET_MARKER;
+  if (txDirection === DIRECTION_RESPONDER) flags |= FLAG_DIR_RESPONDER;
 
   const header = encodeFrameHeader({
     sessionId: session.sessionId,
     epoch: session.epoch,
-    seqNo,
+    seqNo: nextSeq,
     fecGroupId,
     shardIndex,
     fecDataCount,
@@ -845,8 +1063,8 @@ export function sealFrame(session, payload, opts = {}) {
     payloadLen: plaintext.length,
   });
 
-  const nonce = deriveDeterministicNonce(session.nonceSalt, session.epoch, seqNo, isParity, fecGroupId);
-  const cipher = crypto.createCipheriv(session.cipher, session.aeadKey, nonce, { authTagLength: AEAD_TAG_BYTES });
+  const nonce = deriveDeterministicNonce(txNonceSalt, session.epoch, nextSeq, isParity, fecGroupId, txDirection);
+  const cipher = crypto.createCipheriv(session.cipher, txKey, nonce, { authTagLength: AEAD_TAG_BYTES });
   cipher.setAAD(header);
   const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
   const authTag = cipher.getAuthTag();
@@ -875,10 +1093,15 @@ export function sealDataFrame(session, payload, opts = {}) {
 }
 
 /**
- * Opens and authenticates a wire frame. Rejects tampered headers (AAD), ciphertext, tag,
- * mismatched session ID, or wrong epoch.
+ * Opens and authenticates a wire frame with:
+ *   1. Strict sessionId, cipher, and directional flag verification (blocks reflection attacks).
+ *   2. RFC 6479 64-bit sliding anti-replay window (checked prior to decrypt, committed strictly AFTER AEAD).
+ *   3. Post-AEAD authenticated 0-RTT ratchet when `opts.allowInBandRatchet === true` and
+ *      `headerFields.isRatchetMarker && headerFields.epoch === session.epoch + 1`:
+ *      verifies AEAD tag against candidate next-epoch keys FIRST — spoofed ratchet frames
+ *      NEVER mutate or zeroize live session keys!
  */
-export function openFrame(session, wireBuffer) {
+export function openFrame(session, wireBuffer, opts = {}) {
   const wire = Buffer.isBuffer(wireBuffer) ? wireBuffer : Buffer.from(wireBuffer);
   if (wire.length < HEADER_BYTES + AEAD_TAG_BYTES || wire.length > SAFE_MTU_BYTES) {
     throw new Error(`Invalid wire frame size ${wire.length} B (valid range: ${HEADER_BYTES + AEAD_TAG_BYTES}..${SAFE_MTU_BYTES} B)`);
@@ -894,33 +1117,107 @@ export function openFrame(session, wireBuffer) {
   if (!headerFields.sessionId.equals(session.sessionId)) {
     throw new Error('Wire frame sessionId mismatch');
   }
-  if (headerFields.epoch !== session.epoch) {
-    throw new Error(`Wire frame epoch mismatch: frame epoch=${headerFields.epoch}, session epoch=${session.epoch}`);
-  }
   if (headerFields.cipher !== session.cipher) {
     throw new Error(`Wire frame cipher mismatch: frame=${headerFields.cipher}, session=${session.cipher}`);
   }
 
+  const expectedRxDirection = session.rxDirection ?? DIRECTION_INITIATOR;
+  if (headerFields.direction !== expectedRxDirection) {
+    throw new Error(
+      `Wire frame direction mismatch (reflection blocked): frame dir=${headerFields.direction}, expected rxDir=${expectedRxDirection}`,
+    );
+  }
+
   const ciphertext = wire.subarray(HEADER_BYTES, HEADER_BYTES + headerFields.payloadLen);
   const authTag = wire.subarray(HEADER_BYTES + headerFields.payloadLen);
+
+  // Case A: Post-AEAD authenticated in-band 0-RTT epoch advance (opt-in via allowInBandRatchet)
+  const allowInBandRatchet = opts.allowInBandRatchet === true;
+  if (allowInBandRatchet && headerFields.isRatchetMarker && headerFields.epoch === session.epoch + 1) {
+    if (!Number.isSafeInteger(headerFields.seqNo) || headerFields.seqNo < 1 || headerFields.seqNo > MAX_SEQ_NO_PER_EPOCH) {
+      throw new Error(`Anti-replay rejection (REPLAY_INVALID_SEQNO): seqNo=${headerFields.seqNo}`);
+    }
+    const candidate = peekNextEpochKeys(session);
+    try {
+      const nonce = deriveDeterministicNonce(
+        candidate.nextRxNonceSalt,
+        headerFields.epoch,
+        headerFields.seqNo,
+        headerFields.isParity,
+        headerFields.fecGroupId,
+        expectedRxDirection,
+      );
+      const decipher = crypto.createDecipheriv(session.cipher, candidate.nextRxKey, nonce, {
+        authTagLength: AEAD_TAG_BYTES,
+      });
+      decipher.setAAD(header);
+      decipher.setAuthTag(authTag);
+      const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+
+      // AEAD tag verified! ONLY NOW commit ratchet & zeroize retired epoch keys!
+      candidate.zeroize();
+      const ratchetResult = ratchetSessionEpoch(session, {
+        reason: 'AUTHENTICATED_INBAND_RATCHET_MARKER_SYNC',
+      });
+      session.replayWindow.commit(headerFields.seqNo);
+
+      return {
+        headerFields,
+        plaintext,
+        nonceHex: nonce.toString('hex'),
+        wireBytes: wire.length,
+        ratcheted: true,
+        ratchetResult,
+      };
+    } catch (err) {
+      // Spoofed or corrupt ratchet frame: wipe candidate keys; LIVE SESSION REMAINS 100% INTACT!
+      candidate.zeroize();
+      throw new Error(`Unauthenticated ratchet frame rejected (live epoch ${session.epoch} preserved): ${err.message}`);
+    }
+  }
+
+  if (headerFields.epoch !== session.epoch) {
+    throw new Error(`Wire frame epoch mismatch: frame epoch=${headerFields.epoch}, session epoch=${session.epoch}`);
+  }
+
+  // Ensure RFC 6479 replay window exists and check BEFORE AEAD decryption (read-only)
+  if (!session.replayWindow) {
+    session.replayWindow = new ReplayWindow64(REPLAY_WINDOW_BITS);
+  }
+  const replayCheck = session.replayWindow.check(headerFields.seqNo);
+  if (!replayCheck.ok) {
+    session.replayWindow.rejectedCount += 1;
+    throw new Error(
+      `Anti-replay rejection (${replayCheck.reason}): seqNo=${headerFields.seqNo}, highestSeq=${session.replayWindow.highestSeq}`,
+    );
+  }
+
+  const rxKey = session.rxKey || session.aeadKey;
+  const rxNonceSalt = session.rxNonceSalt || session.nonceSalt;
   const nonce = deriveDeterministicNonce(
-    session.nonceSalt,
+    rxNonceSalt,
     headerFields.epoch,
     headerFields.seqNo,
     headerFields.isParity,
     headerFields.fecGroupId,
+    expectedRxDirection,
   );
 
-  const decipher = crypto.createDecipheriv(session.cipher, session.aeadKey, nonce, { authTagLength: AEAD_TAG_BYTES });
+  const decipher = crypto.createDecipheriv(session.cipher, rxKey, nonce, { authTagLength: AEAD_TAG_BYTES });
   decipher.setAAD(header);
   decipher.setAuthTag(authTag);
 
   const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+
+  // Commit sequence number strictly AFTER AEAD authentication succeeds!
+  session.replayWindow.commit(headerFields.seqNo);
+
   return {
     headerFields,
     plaintext,
     nonceHex: nonce.toString('hex'),
     wireBytes: wire.length,
+    ratcheted: false,
   };
 }
 
@@ -1008,30 +1305,74 @@ export function recoverMissingDataShard({ fecDataCount, receivedDataShards, pari
 }
 
 /**
- * Stateful receiver-side FEC group accumulator. Only accepts AEAD-authenticated shards!
+ * Bounded LRU stateful receiver-side FEC group accumulator.
+ * - Only accepts AEAD-authenticated shards!
+ * - Keys groups by `${epoch}:${fecGroupId}` to prevent uint16 wraparound & cross-epoch collisions.
+ * - Enforces hard LRU memory cap (`maxGroups`, default 256) with plaintext buffer zeroization on eviction.
  */
 export class FecBlockCollector {
-  constructor() {
-    /** @type {Map<number, { fecDataCount: number, dataShards: Map<number, Buffer>, parityPayload: Buffer | null, recoveredIndices: Set<number> }>} */
+  constructor(opts = {}) {
+    this.maxGroups = Math.max(1, Math.min(4096, Math.floor(opts.maxGroups ?? MAX_FEC_GROUPS_DEFAULT)));
+    /** @type {Map<string, { epoch: number, fecGroupId: number, fecDataCount: number, dataShards: Map<number, Buffer>, parityPayload: Buffer | null, recoveredIndices: Set<number> }>} */
     this.groups = new Map();
+    this.evictedCount = 0;
+  }
+
+  get size() {
+    return this.groups.size;
+  }
+
+  _wipeGroup(group) {
+    if (!group) return;
+    for (const buf of group.dataShards.values()) buf.fill(0);
+    group.dataShards.clear();
+    if (group.parityPayload) group.parityPayload.fill(0);
+    group.parityPayload = null;
+  }
+
+  evictEpochBelow(minEpoch) {
+    let removed = 0;
+    for (const [key, group] of this.groups.entries()) {
+      if (group.epoch < minEpoch) {
+        this._wipeGroup(group);
+        this.groups.delete(key);
+        this.evictedCount += 1;
+        removed += 1;
+      }
+    }
+    return removed;
   }
 
   /**
    * Registers an authenticated data or parity shard and returns any immediately recovered missing shard.
-   * @param {{ fecGroupId: number, fecDataCount: number, shardIndex: number, isParity: boolean }} headerFields
+   * @param {{ epoch?: number, fecGroupId: number, fecDataCount: number, shardIndex: number, isParity: boolean }} headerFields
    * @param {Buffer} plaintext
    */
   ingest(headerFields, plaintext) {
+    const epoch = headerFields.epoch ?? 1;
     const { fecGroupId, fecDataCount, shardIndex, isParity } = headerFields;
-    let group = this.groups.get(fecGroupId);
+    const groupKey = `${epoch}:${fecGroupId}`;
+    let group = this.groups.get(groupKey);
     if (!group) {
+      while (this.groups.size >= this.maxGroups) {
+        const oldestKey = this.groups.keys().next().value;
+        this._wipeGroup(this.groups.get(oldestKey));
+        this.groups.delete(oldestKey);
+        this.evictedCount += 1;
+      }
       group = {
+        epoch,
+        fecGroupId,
         fecDataCount,
         dataShards: new Map(),
         parityPayload: null,
         recoveredIndices: new Set(),
       };
-      this.groups.set(fecGroupId, group);
+      this.groups.set(groupKey, group);
+    } else {
+      // Refresh LRU position on active group touch
+      this.groups.delete(groupKey);
+      this.groups.set(groupKey, group);
     }
 
     if (isParity) {
@@ -1052,6 +1393,7 @@ export class FecBlockCollector {
         group.recoveredIndices.add(missingIndex);
         return {
           recovered: true,
+          epoch,
           fecGroupId,
           missingIndex,
           recoveredPlaintext,
@@ -1060,6 +1402,52 @@ export class FecBlockCollector {
     }
     return { recovered: false };
   }
+}
+
+/**
+ * Deterministic 2-state Gilbert-Elliott Markov burst packet-loss generator
+ * for honest SATCOM rain-fade & substation EMI burst-drop evaluation (where 2+ drops in one
+ * `(k, 1)` XOR FEC block honestly exceed single-parity recovery capacity).
+ *
+ * @param {number} totalFrames
+ * @param {{ pGoodToBad?: number, pBadToGood?: number, lossInGood?: number, lossInBad?: number, seed?: number }} [opts]
+ */
+export function simulateGilbertElliottLoss(totalFrames, opts = {}) {
+  const pGoodToBad = opts.pGoodToBad ?? 0.04;
+  const pBadToGood = opts.pBadToGood ?? 0.35;
+  const lossInGood = opts.lossInGood ?? 0.005;
+  const lossInBad = opts.lossInBad ?? 0.85;
+  let state = (opts.seed ?? 0x51a7c0de) >>> 0;
+  const nextRand = () => {
+    state = (Math.imul(1664525, state) + 1013904223) >>> 0;
+    return state / 0x100000000;
+  };
+  let inBadState = false;
+  const droppedIndices = [];
+  let maxBurstLength = 0;
+  let currentBurst = 0;
+  for (let i = 0; i < totalFrames; i += 1) {
+    if (inBadState) {
+      if (nextRand() < pBadToGood) inBadState = false;
+    } else if (nextRand() < pGoodToBad) {
+      inBadState = true;
+    }
+    const dropProb = inBadState ? lossInBad : lossInGood;
+    if (nextRand() < dropProb) {
+      droppedIndices.push(i);
+      currentBurst += 1;
+      if (currentBurst > maxBurstLength) maxBurstLength = currentBurst;
+    } else {
+      currentBurst = 0;
+    }
+  }
+  return {
+    model: 'GILBERT_ELLIOTT_2STATE_MARKOV',
+    totalFrames,
+    droppedIndices,
+    droppedCount: droppedIndices.length,
+    maxBurstLength,
+  };
 }
 
 // ============================================================================
@@ -1201,6 +1589,7 @@ export function computeTransportComparison({
     (profile.baseRttMs >= 20 ? measuredP99JitterMs <= 2.5 : otPqTunnelTailLatencyMs <= profile.maxLatencyBudgetMs);
 
   return {
+    modelType: 'ANALYTICAL_MODEL',
     profileId: profile.id,
     profileName: profile.name,
     baseRttMs: rttMs,
@@ -1439,18 +1828,15 @@ export async function runLiveLoopbackTunnelBenchmark({
         return;
       }
 
-      // Steady-state encrypted data/parity frame arrival
+      // Steady-state encrypted data/parity frame arrival (post-AEAD authenticated ratchet + RFC 6479 anti-replay)
       if (!responderSession) return;
       try {
-        const peekHdr = decodeFrameHeader(msg);
-        // Handle 0-RTT in-band epoch ratchet marker seamlessly
-        let ratchetRanOnThisFrame = false;
-        if (peekHdr.isRatchetMarker && peekHdr.epoch === responderSession.epoch + 1) {
-          ratchetSessionEpoch(responderSession, { reason: 'INBAND_RATCHET_MARKER_SYNC' });
+        const opened = openFrame(responderSession, msg, { allowInBandRatchet: true });
+        const ratchetRanOnThisFrame = Boolean(opened.ratcheted);
+        if (ratchetRanOnThisFrame) {
           serverRatchetsObserved += 1;
-          ratchetRanOnThisFrame = true;
+          fecCollector.evictEpochBelow(responderSession.epoch);
         }
-        const opened = openFrame(responderSession, msg);
         if (opened.headerFields.fecGroupId === 0) {
           if (frameAckWaiter) {
             const w = frameAckWaiter;
@@ -1461,7 +1847,7 @@ export async function runLiveLoopbackTunnelBenchmark({
         }
         aeadAuthPassedCount += 1;
         const recvNs = process.hrtime.bigint();
-        const sentNs = sendStartBySeq.get(opened.headerFields.seqNo);
+        const sentNs = sendStartBySeq.get(`${opened.headerFields.epoch}:${opened.headerFields.seqNo}`);
         if (sentNs !== undefined && !opened.headerFields.isParity) {
           const elapsedMs = Number(recvNs - sentNs) / 1_000_000;
           if (ratchetRanOnThisFrame) {
@@ -1556,8 +1942,11 @@ export async function runLiveLoopbackTunnelBenchmark({
       Boolean(shSharedSecretBuf && finSharedSecretBuf) &&
       crypto.timingSafeEqual(shSharedSecretBuf, finSharedSecretBuf);
     const derivedKeysMatch =
-      crypto.timingSafeEqual(initiatorSession.aeadKey, responderSession.aeadKey) &&
-      crypto.timingSafeEqual(initiatorSession.nonceSalt, responderSession.nonceSalt) &&
+      crypto.timingSafeEqual(initiatorSession.txKey, responderSession.rxKey) &&
+      crypto.timingSafeEqual(responderSession.txKey, initiatorSession.rxKey) &&
+      crypto.timingSafeEqual(initiatorSession.txNonceSalt, responderSession.rxNonceSalt) &&
+      crypto.timingSafeEqual(responderSession.txNonceSalt, initiatorSession.rxNonceSalt) &&
+      !crypto.timingSafeEqual(initiatorSession.txKey, responderSession.txKey) &&
       crypto.timingSafeEqual(initiatorSession.chainKey, responderSession.chainKey);
 
     const sharedSecretFingerprint = sha256Hex(finSharedSecretBuf).slice(0, 16);
@@ -1653,7 +2042,7 @@ export async function runLiveLoopbackTunnelBenchmark({
           fecDataCount: k,
           isRatchetMarker: applyRatchetFlag,
         });
-        sendStartBySeq.set(sealed.headerFields.seqNo, tSendStart);
+        sendStartBySeq.set(`${sealed.headerFields.epoch}:${sealed.headerFields.seqNo}`, tSendStart);
         maxWireDataFrameBytes = Math.max(maxWireDataFrameBytes, sealed.wireBytes);
 
         if (!sampleFrameSnapshot) {
@@ -1897,12 +2286,13 @@ export async function runLiveLoopbackTunnelBenchmark({
 // ============================================================================
 
 /**
- * Runs complete cryptographic, framing, tamper-rejection, FEC, ratchet, and live UDP selftest.
+ * Runs complete cryptographic, framing, tamper-rejection, RFC 6479 anti-replay,
+ * directional nonce uniqueness, post-AEAD ratchet defense, FEC, and live UDP selftest.
  */
 export async function runCompleteSelftest() {
   const checks = [];
 
-  // 1. Handshake + Tampered Peer Signature Rejection
+  // 1. Handshake + Directional Key Separation + Tampered Peer Signature Rejection
   const initId = generatePeerIdentity('selftest-init');
   const respId = generatePeerIdentity('selftest-resp');
   const hs = performEpochHandshake({
@@ -1923,19 +2313,40 @@ export async function runCompleteSelftest() {
   } catch {
     tamperedSigRejected = true;
   }
+  const fInit1 = sealDataFrame(hs.initiatorSession, Buffer.from('INIT_FRAME_1'));
+  const fResp1 = sealDataFrame(hs.responderSession, Buffer.from('RESP_FRAME_1'));
+  const bidirectionalNoncesDistinct =
+    fInit1.nonceHex !== fResp1.nonceHex &&
+    !hs.initiatorSession.txKey.equals(hs.responderSession.txKey) &&
+    openFrame(hs.responderSession, fInit1.wireFrame).plaintext.toString() === 'INIT_FRAME_1' &&
+    openFrame(hs.initiatorSession, fResp1.wireFrame).plaintext.toString() === 'RESP_FRAME_1';
   checks.push({
-    name: 'FIPS 203 ML-KEM-1024 + FIPS 204 ML-DSA-87 Handshake & Tamper Rejection',
-    passed: hs.handshakeProof.sharedSecretMatch && hs.handshakeProof.derivedKeysMatch && tamperedSigRejected,
-    detail: `ct=${ML_KEM_1024_CT_BYTES} B, sig=${ML_DSA_87_SIG_BYTES} B, ${hs.handshakeProof.totalHandshakeMs} ms`,
+    name: 'FIPS 203 ML-KEM-1024 + FIPS 204 ML-DSA-87 Handshake, Directional Keys & Tamper Rejection',
+    passed:
+      hs.handshakeProof.sharedSecretMatch &&
+      hs.handshakeProof.derivedKeysMatch &&
+      hs.handshakeProof.directionalKeysDistinct &&
+      bidirectionalNoncesDistinct &&
+      tamperedSigRejected,
+    detail: `ct=${ML_KEM_1024_CT_BYTES} B, sig=${ML_DSA_87_SIG_BYTES} B, distinct dir nonces, ${hs.handshakeProof.totalHandshakeMs} ms`,
   });
 
-  // 2. Both AEAD Ciphers + 28 B AAD Header Tamper Rejection
-  let aeadBothOk = true;
+  // 2. Both AEAD Ciphers + 28 B AAD Tamper Rejection + RFC 6479 Anti-Replay Window
+  let aeadAndReplayOk = true;
   for (const cipher of SUPPORTED_CIPHERS) {
     const pair = performEpochHandshake({ profileId: 'DVB_S2X_GEO_600MS', cipher });
-    const msg = Buffer.from(`OT-TELEMETRY-CHECK-${cipher}-GOOSE-TRIP`, 'utf8');
+    const msg = Buffer.from(`OT-TELEMETRY-CHECK-${cipher}-TRIP-BREAKER`, 'utf8');
     const sealed = sealDataFrame(pair.initiatorSession, msg, { fecGroupId: 1, shardIndex: 0 });
     const opened = openFrame(pair.responderSession, sealed.wireFrame);
+
+    // Replay of identical wireFrame MUST be rejected by RFC 6479 window
+    let replayRejected = false;
+    try {
+      openFrame(pair.responderSession, sealed.wireFrame);
+    } catch {
+      replayRejected = true;
+    }
+
     const tampered = Buffer.from(sealed.wireFrame);
     tampered[20] ^= 0x01; // Flip 1 bit in 28 B AAD header
     let aadRejected = false;
@@ -1944,22 +2355,22 @@ export async function runCompleteSelftest() {
     } catch {
       aadRejected = true;
     }
-    if (!opened.plaintext.equals(msg) || sealed.header.length !== HEADER_BYTES || !aadRejected) {
-      aeadBothOk = false;
+    if (!opened.plaintext.equals(msg) || sealed.header.length !== HEADER_BYTES || !aadRejected || !replayRejected) {
+      aeadAndReplayOk = false;
     }
   }
   checks.push({
-    name: '28 B Binary Header + AES-256-GCM & ChaCha20-Poly1305 AEAD + AAD Tamper Rejection',
-    passed: aeadBothOk,
-    detail: `header=${HEADER_BYTES} B, tag=${AEAD_TAG_BYTES} B, MTU<=${SAFE_MTU_BYTES} B`,
+    name: '28 B Header + AES-256-GCM / ChaCha20-Poly1305 AEAD + AAD Tamper & RFC 6479 Anti-Replay',
+    passed: aeadAndReplayOk,
+    detail: `header=${HEADER_BYTES} B, tag=${AEAD_TAG_BYTES} B, 64-bit replay window, MTU<=${SAFE_MTU_BYTES} B`,
   });
 
-  // 3. Systematic XOR FEC Recovery
+  // 3. Systematic XOR FEC Recovery (Bounded LRU Collector)
   const shards = [
-    Buffer.from('GOOSE-TRIP-RELAY-01: BREAKER_OPEN', 'utf8'),
-    Buffer.from('SV-PHASE-A: 138.4kV 50.00Hz', 'utf8'),
-    Buffer.from('SV-PHASE-B: 138.2kV 50.00Hz', 'utf8'),
-    Buffer.from('SV-PHASE-C: 138.5kV 50.00Hz', 'utf8'),
+    Buffer.from('R-GOOSE-TRIP-RELAY-01: BREAKER_OPEN', 'utf8'),
+    Buffer.from('R-SV-PHASE-A: 138.4kV 50.00Hz', 'utf8'),
+    Buffer.from('R-SV-PHASE-B: 138.2kV 50.00Hz', 'utf8'),
+    Buffer.from('R-SV-PHASE-C: 138.5kV 50.00Hz', 'utf8'),
   ];
   const parity = buildFecParityPayload(shards);
   const partial = new Map([
@@ -1974,17 +2385,41 @@ export async function runCompleteSelftest() {
     detail: `recovered shard #${rec.missingIndex} (${rec.recoveredPlaintext.length} B exact match)`,
   });
 
-  // 4. 0-RTT Forward-Secret Key Ratchet
+  // 4. Post-AEAD Authenticated 0-RTT Forward-Secret Key Ratchet & Spoofed Ratchet Defense
   const rPair = performEpochHandshake({ profileId: 'IEC_62443_SL4_SCADA' });
+  const spoofedHdr = encodeFrameHeader({
+    sessionId: rPair.responderSession.sessionId,
+    epoch: 2,
+    seqNo: 1,
+    fecGroupId: 1,
+    shardIndex: 0,
+    fecDataCount: 4,
+    flags: FLAG_RATCHET_MARKER,
+    profileCode: rPair.responderSession.profileCode,
+    payloadLen: 0,
+  });
+  const spoofedRatchetPkt = Buffer.concat([spoofedHdr, Buffer.alloc(AEAD_TAG_BYTES, 0xde)]);
+  let spoofedRejected = false;
+  try {
+    openFrame(rPair.responderSession, spoofedRatchetPkt, { allowInBandRatchet: true });
+  } catch {
+    spoofedRejected = true;
+  }
+  const liveEpochPreserved = rPair.responderSession.epoch === 1;
   const rInfo = ratchetSessionEpoch(rPair.initiatorSession);
-  ratchetSessionEpoch(rPair.responderSession);
   const rMsg = Buffer.from('EPOCH-2-FORWARD-SECRET-SCADA-COMMAND', 'utf8');
-  const rSealed = sealDataFrame(rPair.initiatorSession, rMsg);
-  const rOpened = openFrame(rPair.responderSession, rSealed.wireFrame);
+  const rSealed = sealDataFrame(rPair.initiatorSession, rMsg, { isRatchetMarker: true });
+  const rOpened = openFrame(rPair.responderSession, rSealed.wireFrame, { allowInBandRatchet: true });
   checks.push({
-    name: '0-RTT HKDF-SHA-512 Forward-Secret Key Ratchet & Key Zeroization',
-    passed: rInfo.newEpoch === 2 && rInfo.previousKeyZeroized && rOpened.plaintext.equals(rMsg),
-    detail: `epoch ${rInfo.previousEpoch} -> ${rInfo.newEpoch}, 0 RTT, old key zeroized`,
+    name: 'Post-AEAD Authenticated 0-RTT HKDF-SHA-512 Ratchet & Spoofed-Ratchet Immunity',
+    passed:
+      spoofedRejected &&
+      liveEpochPreserved &&
+      rInfo.newEpoch === 2 &&
+      rInfo.previousKeyZeroized &&
+      rOpened.ratcheted === true &&
+      rOpened.plaintext.equals(rMsg),
+    detail: `spoofed 44 B ratchet rejected without bricking epoch 1; authentic epoch 1 -> 2 synced 0-RTT`,
   });
 
   // 5. Live Loopback UDP Benchmark
@@ -2012,8 +2447,38 @@ export async function runCompleteSelftest() {
   };
 }
 
+function bindUdpEndpoint(socket, port, host) {
+  return new Promise((resolve, reject) => {
+    socket.once('error', reject);
+    socket.bind(port, host, () => {
+      socket.removeListener('error', reject);
+      const addr = socket.address();
+      resolve(typeof addr === 'object' ? addr.port : port);
+    });
+  });
+}
+
+function sendUdpTo(socket, buf, port, host) {
+  return new Promise((resolve, reject) => {
+    socket.send(buf, port, host, (err) => {
+      if (err) reject(err);
+      else resolve();
+    });
+  });
+}
+
 /**
- * Starts a lightweight runnable UDP Post-Quantum tunnel proxy (for CLI `proxy` command).
+ * Starts a production-capable UDP Post-Quantum tunnel proxy with REAL 2-peer over-the-wire
+ * FIPS 203 ML-KEM-1024 + FIPS 204 ML-DSA-87 handshaking (`encap` <-> `decap`), directional AEAD,
+ * RFC 6479 64-bit sliding anti-replay, post-AEAD authenticated 0-RTT ratcheting, bounded LRU FEC,
+ * and fail-closed oversize payload rejection (never silent truncation).
+ *
+ * Modes:
+ *   - `decap`: Responder gateway. Accepts wire `CLIENT_HELLO` chunks, replies with `SERVER_HELLO`,
+ *              authenticates + FEC-recovers incoming tunnel frames, forwards plaintext to `remoteHost:remotePort`.
+ *   - `encap`: Initiator gateway. Runs real wire ML-KEM-1024 + ML-DSA-87 handshake against `remoteHost:remotePort`,
+ *              seals local plaintext UDP datagrams from `listenHost:listenPort` + emits `(k, 1)` FEC parity shards.
+ *   - `demo` : Local loopback echo demonstrator using directional handshake + anti-replay.
  */
 export async function startOtPqTunnelProxy({
   mode = 'demo',
@@ -2023,64 +2488,371 @@ export async function startOtPqTunnelProxy({
   remotePort = 47809,
   profileId = 'IEC_61850_62351_SUBSTATION',
   cipher,
+  fecDataShards,
+  identity,
+  expectedPeerPublicKey,
+  allowTofuPeer = false,
+  handshakeTimeoutMs = 5000,
+  autoHandshake = true,
 } = {}) {
+  const normalizedMode = String(mode || '').trim().toLowerCase();
+  if (!['demo', 'encap', 'decap'].includes(normalizedMode)) {
+    throw new Error(`Unsupported proxy mode "${mode}". Valid modes: demo, encap, decap`);
+  }
+
   const profile = resolveProfile(profileId);
   const resolvedCipher = resolveCipher(cipher, profile.defaultCipher);
-  const handshake = performEpochHandshake({ profileId: profile.id, cipher: resolvedCipher });
+  const k = Math.max(1, Math.min(16, Math.floor(fecDataShards || profile.defaultFecDataShards)));
+  const localIdentity = identity || generatePeerIdentity(`ot-proxy-${normalizedMode}`);
 
-  const sock = dgram.createSocket('udp4');
-  await new Promise((resolve, reject) => {
-    sock.once('error', reject);
-    sock.bind(listenPort, listenHost, () => {
-      sock.removeListener('error', reject);
-      resolve();
+  const stats = {
+    framesForwarded: 0,
+    parityShardsSent: 0,
+    fecRecoveredFrames: 0,
+    oversizeDropped: 0,
+    authOrReplayRejected: 0,
+    handshakesCompleted: 0,
+    ratchetsCompleted: 0,
+  };
+
+  // ---- MODE 1: DEMO (Local Loopback Echo Demonstrator) ----
+  if (normalizedMode === 'demo') {
+    const handshake = performEpochHandshake({
+      profileId: profile.id,
+      cipher: resolvedCipher,
+      fecDataShards: k,
+      initiatorIdentity: localIdentity,
     });
-  });
+    stats.handshakesCompleted = 1;
+    const sock = dgram.createSocket('udp4');
+    const actualPort = await bindUdpEndpoint(sock, listenPort, listenHost);
 
-  const bound = sock.address();
-  const actualPort = typeof bound === 'object' ? bound.port : listenPort;
-  let framesForwarded = 0;
-
-  sock.on('message', (msg, rinfo) => {
-    try {
-      if (mode === 'decap') {
-        const opened = openFrame(handshake.responderSession, msg);
-        framesForwarded += 1;
-        sock.send(opened.plaintext, remotePort, remoteHost);
-      } else if (mode === 'encap') {
-        const sliced = msg.subarray(0, MAX_FEC_DATA_PAYLOAD_BYTES);
-        const sealed = sealDataFrame(handshake.initiatorSession, sliced);
-        framesForwarded += 1;
-        sock.send(sealed.wireFrame, remotePort, remoteHost);
-      } else {
-        // demo loopback mode: seal -> open -> echo authenticated response
-        const sliced = msg.subarray(0, MAX_FEC_DATA_PAYLOAD_BYTES);
-        const sealed = sealDataFrame(handshake.initiatorSession, sliced);
-        const opened = openFrame(handshake.responderSession, sealed.wireFrame);
-        framesForwarded += 1;
+    sock.on('message', (msg, rinfo) => {
+      if (msg.length > MAX_FEC_DATA_PAYLOAD_BYTES) {
+        stats.oversizeDropped += 1;
+        return;
+      }
+      try {
+        const sealed = sealDataFrame(handshake.initiatorSession, msg);
+        const opened = openFrame(handshake.responderSession, sealed.wireFrame, { allowInBandRatchet: true });
+        stats.framesForwarded += 1;
         sock.send(opened.plaintext, rinfo.port, rinfo.address);
+      } catch {
+        stats.authOrReplayRejected += 1;
+      }
+    });
+
+    return {
+      mode: normalizedMode,
+      profileId: profile.id,
+      cipher: resolvedCipher,
+      listenEndpoint: `${listenHost}:${actualPort}`,
+      listenPort: actualPort,
+      remoteEndpoint: `${remoteHost}:${remotePort}`,
+      publicKey: localIdentity.publicKey,
+      sessionIdHex: handshake.initiatorSession.sessionIdHex,
+      handshakeProof: handshake.handshakeProof,
+      getStats: () => ({ ...stats, epoch: handshake.initiatorSession.epoch }),
+      close: () => new Promise((resolve) => sock.close(() => resolve())),
+    };
+  }
+
+  // ---- MODE 2: DECAP (Real Wire ML-KEM-1024 + ML-DSA-87 Responder Gateway) ----
+  if (normalizedMode === 'decap') {
+    const sock = dgram.createSocket('udp4');
+    const actualPort = await bindUdpEndpoint(sock, listenPort, listenHost);
+    /** @type {Map<string, Map<number, Buffer>>} */
+    const ctrlReassembly = new Map();
+    /** @type {Map<string, { session: ReturnType<typeof deriveEpochKeys>, fecCollector: FecBlockCollector }>} */
+    const sessionsById = new Map();
+    let activeSessionIdHex = null;
+
+    sock.on('message', (msg, rinfo) => {
+      const ctrl = decodeControlChunk(msg);
+      if (ctrl && ctrl.msgType === 1) {
+        if (!ctrlReassembly.has(ctrl.msgIdHex)) {
+          if (ctrlReassembly.size >= 32) {
+            ctrlReassembly.delete(ctrlReassembly.keys().next().value);
+          }
+          ctrlReassembly.set(ctrl.msgIdHex, new Map());
+        }
+        const parts = ctrlReassembly.get(ctrl.msgIdHex);
+        parts.set(ctrl.chunkIndex, ctrl.payload);
+        if (parts.size === ctrl.totalChunks) {
+          ctrlReassembly.delete(ctrl.msgIdHex);
+          try {
+            const ordered = [];
+            for (let i = 0; i < ctrl.totalChunks; i += 1) ordered.push(parts.get(i));
+            const chMsg = deserializeHandshakeMessage(Buffer.concat(ordered));
+            const peerPub = expectedPeerPublicKey || (allowTofuPeer ? chMsg.initiatorPublicKey : null);
+            if (!peerPub) {
+              stats.authOrReplayRejected += 1;
+              return;
+            }
+            const shRes = respondServerHello({
+              clientHello: chMsg,
+              expectedInitiatorPublicKey: peerPub,
+              responderIdentity: localIdentity,
+            });
+            shRes.sharedSecretBuf.fill(0);
+            const sidHex = shRes.session.sessionIdHex;
+            if (sessionsById.size >= 64) {
+              sessionsById.delete(sessionsById.keys().next().value);
+            }
+            sessionsById.set(sidHex, {
+              session: shRes.session,
+              fecCollector: new FecBlockCollector({ maxGroups: MAX_FEC_GROUPS_DEFAULT }),
+            });
+            activeSessionIdHex = sidHex;
+            stats.handshakesCompleted += 1;
+
+            const shPayload = allowTofuPeer
+              ? { ...shRes.serverHello, responderPublicKey: localIdentity.publicKey }
+              : shRes.serverHello;
+            const shChunks = chunkControlPayload(2, serializeHandshakeMessage(shPayload));
+            for (const chunk of shChunks) {
+              sock.send(chunk, rinfo.port, rinfo.address);
+            }
+          } catch {
+            stats.authOrReplayRejected += 1;
+          }
+        }
+        return;
+      }
+
+      // Steady-state encrypted data/parity frame arrival
+      try {
+        const hdr = decodeFrameHeader(msg);
+        const entry = sessionsById.get(hdr.sessionIdHex);
+        if (!entry) {
+          stats.authOrReplayRejected += 1;
+          return;
+        }
+        const opened = openFrame(entry.session, msg, { allowInBandRatchet: true });
+        if (opened.ratcheted) {
+          stats.ratchetsCompleted += 1;
+          entry.fecCollector.evictEpochBelow(entry.session.epoch);
+        }
+        if (!opened.headerFields.isParity) {
+          stats.framesForwarded += 1;
+          sock.send(opened.plaintext, remotePort, remoteHost);
+        }
+        if (opened.headerFields.fecGroupId > 0) {
+          const fecRes = entry.fecCollector.ingest(opened.headerFields, opened.plaintext);
+          if (fecRes.recovered) {
+            stats.fecRecoveredFrames += 1;
+            stats.framesForwarded += 1;
+            sock.send(fecRes.recoveredPlaintext, remotePort, remoteHost);
+          }
+        }
+      } catch {
+        stats.authOrReplayRejected += 1;
+      }
+    });
+
+    return {
+      mode: normalizedMode,
+      profileId: profile.id,
+      cipher: resolvedCipher,
+      listenEndpoint: `${listenHost}:${actualPort}`,
+      listenPort: actualPort,
+      remoteEndpoint: `${remoteHost}:${remotePort}`,
+      publicKey: localIdentity.publicKey,
+      get sessionIdHex() {
+        return activeSessionIdHex;
+      },
+      getStats: () => {
+        const active = activeSessionIdHex ? sessionsById.get(activeSessionIdHex)?.session : null;
+        return {
+          ...stats,
+          activeSessions: sessionsById.size,
+          epoch: active ? active.epoch : 0,
+          replayRejected: active?.replayWindow?.rejectedCount ?? 0,
+        };
+      },
+      close: () => new Promise((resolve) => sock.close(() => resolve())),
+    };
+  }
+
+  // ---- MODE 3: ENCAP (Real Wire ML-KEM-1024 + ML-DSA-87 Initiator Gateway) ----
+  const ingressSock = dgram.createSocket('udp4');
+  const tunnelSock = dgram.createSocket('udp4');
+  const actualPort = await bindUdpEndpoint(ingressSock, listenPort, listenHost);
+  const tunnelLocalPort = await bindUdpEndpoint(tunnelSock, 0, listenHost);
+
+  let initiatorSession = null;
+  let fecGroupCounter = 1;
+  /** @type {Buffer[]} */
+  let currentBlockPayloads = [];
+  let framesSentInEpoch = 0;
+  let markNextRatchet = false;
+
+  const establishWireHandshake = async () => {
+    const chState = createClientHello({
+      initiatorIdentity: localIdentity,
+      profileId: profile.id,
+      cipher: resolvedCipher,
+      fecDataShards: k,
+    });
+    const chWireMsg = allowTofuPeer
+      ? { ...chState.message, initiatorPublicKey: localIdentity.publicKey }
+      : chState.message;
+    const chChunks = chunkControlPayload(1, serializeHandshakeMessage(chWireMsg));
+
+    /** @type {Map<string, Map<number, Buffer>>} */
+    const shReassembly = new Map();
+
+    const session = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        tunnelSock.removeListener('message', onServerHello);
+        reject(new Error(`Wire ML-KEM-1024 handshake timed out waiting for decap peer at ${remoteHost}:${remotePort}`));
+      }, handshakeTimeoutMs);
+
+      function onServerHello(msg) {
+        const ctrl = decodeControlChunk(msg);
+        if (!ctrl || ctrl.msgType !== 2) return;
+        let parts = shReassembly.get(ctrl.msgIdHex);
+        if (!parts) {
+          parts = new Map();
+          shReassembly.set(ctrl.msgIdHex, parts);
+        }
+        parts.set(ctrl.chunkIndex, ctrl.payload);
+        if (parts.size === ctrl.totalChunks) {
+          clearTimeout(timer);
+          tunnelSock.removeListener('message', onServerHello);
+          try {
+            const ordered = [];
+            for (let i = 0; i < ctrl.totalChunks; i += 1) ordered.push(parts.get(i));
+            const shMsg = deserializeHandshakeMessage(Buffer.concat(ordered));
+            const peerPub = expectedPeerPublicKey || (allowTofuPeer ? shMsg.responderPublicKey : null);
+            if (!peerPub) {
+              reject(new Error('Responder ML-DSA-87 public key missing (provide expectedPeerPublicKey)'));
+              return;
+            }
+            const fin = finalizeClientHandshake({
+              clientHelloState: chState,
+              serverHello: shMsg,
+              expectedResponderPublicKey: peerPub,
+            });
+            fin.sharedSecretBuf.fill(0);
+            resolve(fin.session);
+          } catch (err) {
+            reject(err);
+          }
+        }
+      }
+
+      tunnelSock.on('message', onServerHello);
+      Promise.all(chChunks.map((c) => sendUdpTo(tunnelSock, c, remotePort, remoteHost))).catch((err) => {
+        clearTimeout(timer);
+        tunnelSock.removeListener('message', onServerHello);
+        reject(err);
+      });
+    });
+
+    initiatorSession = session;
+    framesSentInEpoch = 0;
+    stats.handshakesCompleted += 1;
+    return session;
+  };
+
+  if (autoHandshake) {
+    try {
+      await establishWireHandshake();
+    } catch (err) {
+      await Promise.all([
+        new Promise((resolve) => ingressSock.close(() => resolve())),
+        new Promise((resolve) => tunnelSock.close(() => resolve())),
+      ]);
+      throw err;
+    }
+  }
+
+  ingressSock.on('message', (msg) => {
+    if (!initiatorSession) {
+      stats.authOrReplayRejected += 1;
+      return;
+    }
+    if (msg.length > MAX_FEC_DATA_PAYLOAD_BYTES) {
+      // Fail-closed: NEVER silently truncate OT/SCADA control frames!
+      stats.oversizeDropped += 1;
+      return;
+    }
+    try {
+      if (framesSentInEpoch >= profile.ratchetMaxFrames || initiatorSession.lastSentSeqNo >= MAX_SEQ_NO_PER_EPOCH - 2) {
+        ratchetSessionEpoch(initiatorSession, { reason: 'PROXY_AUTO_0RTT_RATCHET' });
+        stats.ratchetsCompleted += 1;
+        framesSentInEpoch = 0;
+        currentBlockPayloads = [];
+        markNextRatchet = true;
+      }
+
+      const shardIndex = currentBlockPayloads.length;
+      const fecGroupId = fecGroupCounter;
+      const payloadCopy = Buffer.from(msg);
+      currentBlockPayloads.push(payloadCopy);
+
+      const sealed = sealDataFrame(initiatorSession, payloadCopy, {
+        fecGroupId,
+        shardIndex,
+        fecDataCount: k,
+        isRatchetMarker: markNextRatchet,
+      });
+      markNextRatchet = false;
+      framesSentInEpoch += 1;
+      stats.framesForwarded += 1;
+      tunnelSock.send(sealed.wireFrame, remotePort, remoteHost);
+
+      if (currentBlockPayloads.length === k) {
+        const parityPayload = buildFecParityPayload(currentBlockPayloads);
+        const sealedParity = sealFrame(initiatorSession, parityPayload, {
+          isParity: true,
+          fecGroupId,
+          shardIndex: k,
+          fecDataCount: k,
+        });
+        stats.parityShardsSent += 1;
+        framesSentInEpoch += 1;
+        tunnelSock.send(sealedParity.wireFrame, remotePort, remoteHost);
+        currentBlockPayloads = [];
+        fecGroupCounter = fecGroupCounter >= 0xfffe ? 1 : fecGroupCounter + 1;
       }
     } catch {
-      // fail-closed on malformed or unauthenticated UDP datagram
+      stats.authOrReplayRejected += 1;
     }
   });
 
-  // Confirm net module availability for TCP-to-UDP bridge diagnostics
-  const ipv4Valid = net.isIPv4(listenHost);
-
   return {
-    mode,
+    mode: normalizedMode,
     profileId: profile.id,
     cipher: resolvedCipher,
     listenEndpoint: `${listenHost}:${actualPort}`,
+    listenPort: actualPort,
+    tunnelLocalPort,
     remoteEndpoint: `${remoteHost}:${remotePort}`,
-    ipv4Valid,
-    sessionIdHex: handshake.initiatorSession.sessionIdHex,
-    handshakeProof: handshake.handshakeProof,
-    getStats: () => ({ framesForwarded, epoch: handshake.initiatorSession.epoch }),
-    close: () =>
-      new Promise((resolve) => {
-        sock.close(() => resolve());
-      }),
+    publicKey: localIdentity.publicKey,
+    get sessionIdHex() {
+      return initiatorSession ? initiatorSession.sessionIdHex : null;
+    },
+    establishWireHandshake,
+    triggerRatchet: () => {
+      if (!initiatorSession) throw new Error('Cannot ratchet before wire handshake completes');
+      const res = ratchetSessionEpoch(initiatorSession, { reason: 'PROXY_MANUAL_0RTT_RATCHET' });
+      stats.ratchetsCompleted += 1;
+      framesSentInEpoch = 0;
+      currentBlockPayloads = [];
+      markNextRatchet = true;
+      return res;
+    },
+    getStats: () => ({
+      ...stats,
+      epoch: initiatorSession ? initiatorSession.epoch : 0,
+    }),
+    close: async () => {
+      await Promise.all([
+        new Promise((resolve) => ingressSock.close(() => resolve())),
+        new Promise((resolve) => tunnelSock.close(() => resolve())),
+      ]);
+    },
   };
 }

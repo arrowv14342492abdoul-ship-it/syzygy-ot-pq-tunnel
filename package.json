@@ -1,7 +1,7 @@
 {
   "name": "@syzygy-pqc/ot-pq-tunnel",
-  "version": "1.0.0",
-  "description": "Apache-2.0 Deterministic Post-Quantum UDP Tunnel for OT/ICS, IEC 61850/62351 Substations, IEC 62443 SL-4 SCADA, GSMA PQ.03 5G Core, and DVB-S2X GEO/LEO SATCOM — FIPS 203 ML-KEM-1024 + FIPS 204 ML-DSA-87 epoch handshake, 28-byte binary header, AES-256-GCM / ChaCha20-Poly1305 AEAD, MTU <= 1280 B, systematic XOR FEC single-packet loss recovery, and 0-RTT forward-secret key ratcheting.",
+  "version": "1.1.0",
+  "description": "Apache-2.0 Deterministic Post-Quantum UDP Tunnel for OT/ICS (IEC 61850-90-5 R-GOOSE/R-SV, IEC 62443 SL-4 SCADA), GSMA PQ.03 5G Core, and DVB-S2X GEO/LEO SATCOM — FIPS 203 ML-KEM-1024 + FIPS 204 ML-DSA-87 2-peer wire handshake, separate directional AEAD keys/nonces, RFC 6479 64-bit sliding anti-replay, MTU <= 1280 B, bounded LRU XOR FEC, and post-AEAD authenticated 0-RTT key ratcheting.",
   "type": "module",
   "license": "Apache-2.0",
   "author": "Syzygy Holdings B.V.",
@@ -22,6 +22,7 @@
   "files": [
     "bin/",
     "src/",
+    "action.yml",
     "Dockerfile",
     "LICENSE",
     "README.md",

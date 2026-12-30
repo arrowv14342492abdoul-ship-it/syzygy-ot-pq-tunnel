@@ -1,0 +1,94 @@
+name: 'Syzygy OT-PQ-Tunnel Verification & Benchmark (v1.1)'
+description: 'Post-Quantum UDP tunnel selftest and loopback jitter/FEC verification (FIPS 203 ML-KEM-1024 + FIPS 204 ML-DSA-87 via @noble/post-quantum, directional AEAD, RFC 6479 anti-replay, post-AEAD ratchet).'
+author: 'Syzygy Holdings B.V. (Standalone EU Entity) & Syzygy Defense, Inc. (Standalone US Entity)'
+branding:
+  icon: 'radio'
+  color: 'blue'
+
+inputs:
+  mode:
+    description: 'Verification mode to execute (selftest or benchmark)'
+    required: false
+    default: 'selftest'
+  profile:
+    description: 'OT/5G/SATCOM profile ID for benchmark mode'
+    required: false
+    default: 'IEC_61850_62351_SUBSTATION'
+  loss:
+    description: 'Simulated packet loss percentage (0-10) for benchmark mode'
+    required: false
+    default: '5'
+  cipher:
+    description: 'AEAD cipher (aes-256-gcm or chacha20-poly1305)'
+    required: false
+    default: 'aes-256-gcm'
+  json-output:
+    description: 'Output file path for JSON verification report'
+    required: false
+    default: 'ot-pq-tunnel-report.json'
+
+outputs:
+  report-path:
+    description: 'Path to the generated JSON report'
+    value: ${{ steps.tunnel_verify.outputs.report_path }}
+  passed:
+    description: 'Whether all cryptographic, anti-replay, FEC, and jitter checks passed'
+    value: ${{ steps.tunnel_verify.outputs.passed }}
+  p99-jitter-ms:
+    description: 'Measured steady-state loopback p99 latency in milliseconds'
+    value: ${{ steps.tunnel_verify.outputs.p99_jitter_ms }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Install @noble/post-quantum Runtime Dependency
+      shell: bash
+      run: |
+        set -euo pipefail
+        if [ ! -d "${{ github.action_path }}/node_modules/@noble/post-quantum" ]; then
+          npm --prefix "${{ github.action_path }}" ci --omit=dev --no-audit --no-fund
+        fi
+
+    - name: Run @syzygy-pqc/ot-pq-tunnel v1.1.0 Verification
+      id: tunnel_verify
+      shell: bash
+      env:
+        INPUT_MODE: ${{ inputs.mode }}
+        INPUT_PROFILE: ${{ inputs.profile }}
+        INPUT_LOSS: ${{ inputs.loss }}
+        INPUT_CIPHER: ${{ inputs.cipher }}
+        INPUT_OUT: ${{ inputs.json-output }}
+        CLI_BIN: ${{ github.action_path }}/bin/ot-pq-tunnel.mjs
+      run: |
+        set -euo pipefail
+        if [ "$INPUT_MODE" = "benchmark" ]; then
+          node "$CLI_BIN" benchmark --profile="$INPUT_PROFILE" --loss="$INPUT_LOSS" --cipher="$INPUT_CIPHER" --json > "$INPUT_OUT"
+        else
+          node "$CLI_BIN" selftest --json > "$INPUT_OUT"
+        fi
+        node -e '
+          const fs = require("node:fs");
+          const rep = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+          const p99 = rep.liveBenchmark?.jitter?.p99Ms ?? rep.jitter?.p99Ms ?? 0;
+          const out = [
+            `report_path=${process.argv[1]}`,
+            `passed=${Boolean(rep.passed)}`,
+            `p99_jitter_ms=${p99}`,
+          ].join("\n") + "\n";
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, out);
+        ' "$INPUT_OUT"
+
+    - name: Write SYZYGY Compliance Summary
+      if: always()
+      shell: bash
+      run: |
+        # SYZYGY_W87_STEP_SUMMARY
+        if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+          {
+            echo "### SYZYGY Compliance Check — \`@syzygy-pqc/ot-pq-tunnel@1.1.0\`"
+            echo ""
+            echo "| Package | License | Runtime Deps | Pro / Enterprise Suite | Live Portal |"
+            echo "| :--- | :---: | :---: | :--- | :--- |"
+            echo "| \`@syzygy-pqc/ot-pq-tunnel\` | Apache-2.0 | 1 (\`@noble/post-quantum\`) | OT-SATCOM-PQ Gateway | [syzygy-pqc.eu](https://syzygy-pqc.eu/?dealroom=commercial&pkg=ot-pq-tunnel&cliff=cnsa2-cra-nis2-jan1&sku=syz-pqc-radar-mtc-starter-mo) |"
+          } >> "$GITHUB_STEP_SUMMARY"
+        fi
