@@ -1,0 +1,79 @@
+name: CI & Verified Release — @syzygy-pqc/ot-pq-tunnel
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-verify:
+    name: Node ${{ matrix.node }} · OT-PQ-Tunnel Security & Loopback Suite
+    runs-on: ubuntu-latest
+    env:
+      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ['22', '24']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - name: Install Audited Runtime Dependency (@noble/post-quantum)
+        run: npm ci --no-audit --no-fund
+      - name: Enforce Strictly 1 Runtime Dependency (@noble/post-quantum)
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            const keys = Object.keys(pkg.dependencies || {});
+            if (keys.length !== 1 || keys[0] !== "@noble/post-quantum") {
+              throw new Error(`Expected strictly 1 dep (@noble/post-quantum), got: ${JSON.stringify(keys)}`);
+            }
+          '
+      - name: Run Full Security, Anti-Replay & 2-Peer Wire Proxy Suite
+        run: node --test test/otPqTunnel.test.mjs
+      - name: Verify Clean CLI selftest --json Output
+        run: |
+          set -euo pipefail
+          node bin/ot-pq-tunnel.mjs selftest --json > /tmp/ot-selftest.json
+          node -e '
+            const fs = require("node:fs");
+            const rep = JSON.parse(fs.readFileSync("/tmp/ot-selftest.json", "utf8"));
+            if (!rep.passed) throw new Error("selftest failed");
+          '
+          rm -f /tmp/ot-selftest.json
+      - name: Verify npm pack --dry-run
+        run: npm pack --dry-run --json > /dev/null
+
+  publish-provenance:
+    name: Publish to npm with Provenance
+    needs: test-and-verify
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+      NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          registry-url: 'https://registry.npmjs.org'
+      - name: Publish with OIDC Provenance
+        run: |
+          if [ -z "${NODE_AUTH_TOKEN:-}" ]; then
+            echo "NPM_TOKEN secret not configured; skipping publish."
+            exit 0
+          fi
+          npm publish --provenance --access public
